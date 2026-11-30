@@ -1,340 +1,148 @@
 <div align="center">
 
-<img src="assets/icon.png" alt="Nothing Logo" width="112" height="112" />
+<img src="assets/icon-256.png" width="110" alt="Nothing icon" />
 
 # Nothing
 
-**Instant, frame-perfect file-name search for Windows**
+Search file and folder names on Windows as you type.
 
-*In the spirit of voidtools Everything — powered by raw NTFS MFT indexing, live USN journal streaming, and multi-core SIMD memory search in Rust.*
+<img src="https://img.shields.io/badge/Rust-2021-e11d48?style=flat-square" alt="Rust 2021" />
+<img src="https://img.shields.io/badge/version-1.0.4-2b2d34?style=flat-square" alt="Version 1.0.4" />
+<img src="https://img.shields.io/badge/Windows-x64-2b2d34?style=flat-square" alt="Windows x64" />
+<img src="https://img.shields.io/github/last-commit/projectGloria/Nothing?style=flat-square&color=e11d48" alt="Last commit" />
 
-<p>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-00B074.svg?style=flat-square" alt="License: MIT" /></a>
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20x64-0078D4.svg?style=flat-square&logo=windows" alt="Platform: Windows x64" />
-  <img src="https://img.shields.io/badge/Language-Rust%202021-DEA584.svg?style=flat-square&logo=rust" alt="Rust 2021" />
-  <img src="https://img.shields.io/badge/Query%20Latency-0.7--0.9%20ms-FF8A1F.svg?style=flat-square" alt="Query Latency: 0.7-0.9 ms" />
-  <img src="https://img.shields.io/badge/UI-Win32%20Virtual%20List-5A6988.svg?style=flat-square" alt="Win32 Virtual List" />
-  <img src="https://img.shields.io/badge/Dependencies-Zero%20Runtime%20Deps-success.svg?style=flat-square" alt="Zero Runtime Dependencies" />
-</p>
+<br /><br />
 
----
+<img src="assets/banner.svg" alt="Nothing with raw NTFS indexing, live USN updates, and folder-scoped search" width="100%" />
 
-<p>
-  <a href="#-about-nothing">About</a> •
-  <a href="#-performance-benchmarks">Benchmarks</a> •
-  <a href="#-key-features">Features</a> •
-  <a href="#-visual-tour">Visual Tour</a> •
-  <a href="#-search-syntax">Search Syntax</a> •
-  <a href="#-keyboard-shortcuts">Shortcuts</a> •
-  <a href="#-architecture--internals">Architecture</a> •
-  <a href="#-installation--usage">Installation</a> •
-  <a href="#-building-from-source">Building</a> •
-  <a href="#-configuration">Configuration</a> •
-  <a href="#-design--icon-philosophy">Design</a> •
-  <a href="#-license--acknowledgments">License</a>
-</p>
+<br /><br />
 
-<img width="900" src="assets/nothing-preview.png" alt="Nothing Search Preview" />
+[Features](#features) • [Screenshots](#screenshots) • [How it works](#how-it-works) • [Installation](#installation) • [Usage](#usage) • [Configuration](#configuration) • [Troubleshooting](#troubleshooting)
 
 </div>
 
----
+## About
 
-## ⚡ About Nothing
+Nothing pairs a native Win32 search window with a local Rust indexing service. The service reads the NTFS Master File Table (MFT) on fixed drives with drive letters and follows the USN change journal. The GUI sends queries over a local named pipe. Installing the service requires elevation so it can read raw volumes as LocalSystem. Search results may include names of items your account cannot open.
 
-**Nothing** is a blazingly fast, lightweight desktop search utility for Windows. Type, and your results are there in the exact same frame.
+## Features
 
-Inspired by the speed and simplicity of voidtools *Everything*, Nothing is re-engineered from the ground up in modern Rust with zero runtime dependencies. It pairs a high-throughput background indexing service with an ultra-responsive native Win32 virtual list interface:
+- **Live file and folder search** updates as you type and sorts results by name, path, size, or modification date.
+- **Query filters** combine phrases, wildcards, extensions, boolean operators, and case-sensitive or path-based matching.
+- **Folder-scoped search** opens from a folder or drive's Explorer context menu after service installation.
+- **Windows file actions** include opening items, revealing them in Explorer, copying paths, and dragging files out of the results.
+- **Display options** include a details list, three icon sizes, and System, Light, Dark, and Black themes.
 
-- ⚡ **Direct MFT Ingestion**: Reads the raw NTFS Master File Table (MFT) directly using 8 parallel unbuffered readers, indexing over 1.1 million files in ~3.3 seconds.
-- 📡 **Live Kernel Streaming**: Tails the NTFS USN (Update Sequence Number) change journal for real-time file creation, rename, and deletion events with sub-second latency.
-- 🚀 **SIMD In-Memory Search**: Searches contiguous memory arenas across all CPU cores simultaneously via SIMD `memmem` substring scanning.
-- 🪟 **Pure Native Win32 UI**: Employs an owner-data virtual `ListView` (`LVS_OWNERDATA`) pulling only visible rows on demand over named-pipe IPC — never blocking the UI thread.
-- 🖤 **Modern Theming & Accessibility**: Native Dark Mode, true OLED Black mode, high-DPI PerMonitorV2 support, and instant summon via <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>.
-
----
-
-## 📊 Performance Benchmarks
-
-Measured on a standard consumer PC (*Windows 11, Crucial P3 NVMe SSD, 16 threads, C: drive with 1,142,890 files*):
-
-| Metric | Measurement | Technical Context |
-|---|:---:|---|
-| **Cold Drive Indexing (C:)** | **3.3 s** | 1.34 GB raw MFT parsed across 8 parallel threads (~450 MB/s disk-bound) |
-| **Warm Service Restart** | **86 ms** | Instant snapshot restore (`index.bin`) + USN catch-up replay |
-| **Typical Substring Query** | **0.7–0.9 ms** | Multi-term filters (`chernobyl`, `*.zip`, `mkv`) over 1.1M entries |
-| **Broad & Path Queries** | **6–9 ms** | Full path traversals (`a`, `users\nihil\desktop`) with bitmask memoization |
-| **Live Journal Delta** | **< 1 s** | Kernel-level event tailing for create, rename, delete, and resize |
-| **Memory Footprint** | **~96 B / file** | ~100 MB RAM for 1.1 million indexed records (Struct-of-Arrays arena) |
-| **Binary Footprint** | **< 1.7 MB** | Self-contained static MSVC binaries (`Nothing.exe` 650 KB, `nothing-svc.exe` 540 KB) |
-
----
-
-## ✨ Key Features
-
-<table>
-  <tr>
-    <td width="50%">
-      <h3>⚡ Instant Frame-Perfect Search</h3>
-      <p>Results update keystroke-by-keystroke in the same frame. As you type, the engine narrows existing result sets dynamically without re-scanning the entire arena.</p>
-    </td>
-    <td width="50%">
-      <h3>📂 Zero Directory Walking</h3>
-      <p>Bypasses slow recursive Win32 directory APIs. Reads raw 1 KB MFT record blocks directly at disk saturation speeds (~450 MB/s).</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>🔄 Real-Time USN Journal Tailing</h3>
-      <p>No periodic disk polling. Listens directly to the NTFS change journal written by the Windows kernel to catch file creations, renames, and deletions instantly.</p>
-    </td>
-    <td width="50%">
-      <h3>🚀 Struct-of-Arrays &amp; SIMD</h3>
-      <p>File names reside in contiguous byte buffers with twin case-folded arenas, allowing SIMD vector instructions to scan millions of records in sub-millisecond times.</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <h3>🖥️ Virtual Win32 UI &amp; OLED Mode</h3>
-      <p>Lightweight <code>LVS_OWNERDATA</code> virtual list loads only the ~40 visible rows. Includes Light, System, Dark, and true pitch-black OLED themes.</p>
-    </td>
-    <td width="50%">
-      <h3>🪶 Standalone Single-File Setup</h3>
-      <p>A single 1.6 MB installer deploys the Windows service, desktop client, shell hooks, auto-start tray agent, and registered uninstall handlers.</p>
-    </td>
-  </tr>
-</table>
-
----
-
-## 📸 Visual Tour
-
-### 1. Instant Search &amp; Sub-Millisecond Filtering
-Search millions of files instantly using simple tokens, boolean combinations, extensions, or full path segments.
+## Screenshots
 
 <p align="center">
-  <img src="assets/nothing-preview.png" alt="Nothing Search Interface Preview" width="880" />
+  <img src="assets/screenshot-main.png" alt="Nothing in dark mode filtering sample files by PNG extension" width="720" />
+  <br />
+  <em>The details view shows the name, folder, size, and modification date for each match.</em>
 </p>
 
-### 2. High-Performance Architecture Pipeline
-Data flows directly from raw NTFS disk hardware through contiguous memory-mapped arenas straight to an asynchronous virtual list view.
+## How it works
 
-<p align="center">
-  <img src="assets/architecture.png" alt="Nothing Architecture Pipeline" width="880" />
-</p>
+```mermaid
+flowchart LR
+    A["NTFS Master File Table"] --> C["In-memory index"]
+    B["USN change journal"] --> C
+    D["Index snapshot"] -->|"Restore on startup"| C
+    C -->|"Save periodically"| D
+    E["Win32 search window"] -->|"Query over named pipe"| F["Rust search engine"]
+    C --> F
+    F -->|"Result count and requested rows"| E
+```
 
----
+The service uses parallel matching with `memchr` for substring search. The Win32 virtual list requests rows as needed, and the pipe client runs on a worker thread.
 
-## 🔍 Search Syntax
+## Installation
 
-Nothing provides an intuitive, expressive search query syntax tailored for speed:
+The per-user GitHub installer ships the search window. For a fresh setup with the indexing service, build from source or build the legacy installer below. [GitHub Releases](https://github.com/projectGloria/Nothing/releases)
 
-| Operator / Filter | Example | Description |
-|---|---|---|
-| `AND` *(implicit)* | `project rust` | Matches items containing both `project` and `rust` in any order |
-| `\|` *(OR)* | `cargo \| rustc` | Matches items containing either term (binds tighter than AND) |
-| `!` *(NOT)* | `!target` or `!*.tmp` | Excludes any file or path matching the term |
-| `" "` *(Quotes)* | `"Visual Studio"` | Matches exact phrases containing whitespace |
-| `*` and `?` | `*.mkv`, `log_????.txt` | Wildcard matching evaluated against the entire filename |
-| `\` *(Path separator)* | `users\nihil\desktop` | Automatically promotes the term to a full path match |
-| `ext:` | `ext:jpg;png;webp` | Matches files with any of the specified semicolon-separated extensions |
-| `!type` | `!video`, `!video nihil` | Matches files of a type: `video`, `audio` (`music`), `image` (`pic`), `doc`, `archive`, `exe`. Combines with any other term. Quote it (`!"video"`) to exclude the word instead |
-| `file:` / `folder:` | `file:config` / `folder:src` | Restricts search to only files or only directories |
-| `case:` | `case:README` | Enforces case-sensitive search for this term |
-| `path:` | `path:target` | Explicitly matches the term against the complete absolute path |
+### Build and install the service
 
-> [!TIP]
-> Modifiers can be stacked! For instance, `case:path:Src` will match only paths that contain `Src` with exact casing. Search settings like **Match Case** (<kbd>Ctrl</kbd> + <kbd>I</kbd>) and **Match Path** (<kbd>Ctrl</kbd> + <kbd>U</kbd>) can also be toggled globally from the menu bar.
-
----
-
-## ⌨️ Keyboard Shortcuts
-
-Designed for keyboard-first navigation with full Windows Explorer interoperability:
-
-| Key Binding | Action |
-|---|---|
-| <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> | Summon or dismiss Nothing from anywhere globally |
-| <kbd>Enter</kbd> | Open the selected file or execute program |
-| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | Open containing folder in Windows Explorer |
-| <kbd>Ctrl</kbd> + <kbd>C</kbd> | Copy selected files to Windows clipboard |
-| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | Copy full file paths to clipboard as text |
-| <kbd>Del</kbd> | Delete selected files (moves to Recycle Bin via Explorer dialog) |
-| <kbd>Alt</kbd> + <kbd>Enter</kbd> | Open standard Windows File Properties dialog |
-| <kbd>Shift</kbd> + <kbd>F10</kbd> / *Right Click* | Open native Windows Explorer context shell menu |
-| <kbd>Esc</kbd> | First press clears the search bar; second press hides the window to tray |
-| <kbd>F5</kbd> | Force refresh current search results and index state |
-| <kbd>Tab</kbd> / <kbd>↑</kbd> / <kbd>↓</kbd> | Navigate between search bar and results list |
-| *Drag & Drop* | Drag files directly from the results list into any external application |
-
----
-
-## ⚙️ How It Works (Under the Hood)
-
-Nothing achieves its extreme speed through targeted systems engineering:
-
-- **No Directory Walking**: Standard Windows file enumeration (`FindFirstFile`/`FindNextFile`) takes 18–40 seconds to walk a 1M+ file volume. Nothing opens `\\.\C:` with elevated volume privileges, reads the raw NTFS Master File Table (MFT) using 8 concurrent unbuffered reader threads at ~450 MB/s, and streams 1 KB records directly into memory.
-- **USN Journal Tailing**: After the initial index scan, Nothing continuously tails the NTFS USN Change Journal. The Windows kernel logs all filesystem mutations to this journal; Nothing catches every create, rename, delete, and resize in under a second without polling or disk thrashing.
-- **Instant Snapshots**: The index is serialized directly to `%ProgramData%\Nothing\index.bin` using fast raw memory dumps. Upon machine reboot or service restart, the entire 100 MB database is loaded in ~86 ms via sequential `read_exact` calls, replaying only the journal events that occurred while offline.
-- **Contiguous Struct-of-Arrays**: File names are stored in a contiguous arena alongside a case-folded twin buffer with matching byte offsets. Substring matching is executed across all available CPU cores using SIMD `memmem` search routines instead of individual per-file string allocations.
-- **Zero-Cost Sorting**: Name, size, and modification date permutations are maintained incrementally in memory. A search query simply filters the pre-sorted array through a match bitset, delivering pre-sorted results instantly.
-- **Path Matching Without Paths**: Folder-level answers are memoized using a fast match-crossing bitmask. Searching `users\nihil\desktop` performs a single integer bitmask lookup per file rather than building 1.1 million path strings.
-- **Virtual UI Pipeline**: The user interface is built on pure Win32 using an `LVS_OWNERDATA` ListView that stores 0 items locally. It requests only the visible ~40 rows on demand from the indexing service via a high-speed local named pipe (`\\.\pipe\NothingIndex`). The UI thread never blocks or drops frames.
-
----
-
-## 🚀 Installation & Usage
-
-### Windows Installer (Recommended)
-
-Download and run **`nothing-setup.exe`** (1.6 MB standalone installer):
+Use Windows x64 with Rust's MSVC toolchain and the Visual Studio C++ build tools with a Windows SDK.
 
 ```powershell
-# Interactive installation (prompts for elevation once)
-nothing-setup.exe
-
-# Silent background installation
-nothing-setup.exe /S
-```
-
-The installer automatically:
-1. Copies `Nothing.exe` and `nothing-svc.exe` into `C:\Program Files\Nothing`.
-2. Registers and starts the **Nothing Index** Windows Service (`LocalSystem`, auto-start, auto-restart on failure).
-3. Adds `Nothing.exe --startup` to user startup (running quietly in the notification tray).
-4. Registers Nothing in **Windows Settings ▸ Apps ▸ Installed apps** with clean uninstall support.
-
-### Manual & Portable Usage
-
-You can also run Nothing portably without the setup wrapper:
-```powershell
-# Install/register the indexing service
-Nothing.exe --install
-
-# Uninstall and deregister the service
-Nothing.exe --uninstall
-```
-
-- Press <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd> anywhere to summon the window.
-- Closing the window minimizes it to the system tray for instantaneous re-opening.
-
----
-
-## 🛠️ Building from Source
-
-### Prerequisites
-- **Windows 10 / 11 (x64)**
-- **Rust stable** with the **MSVC toolchain** (`x86_64-pc-windows-msvc`)
-- **Windows SDK** (for `makeappx.exe`, used by the installer build)
-- Administrator privileges for building the installer and interacting with raw NTFS volumes
-
-### Repository Layout
-```
-crates/
-├── core/   # Indexing engine, SIMD search, snapshot format, pipe protocol (pure Rust, unit tested)
-├── svc/    # nothing-svc.exe: MFT reader, USN journal tailer, service host, named-pipe server
-├── ui/       # Nothing.exe: native Win32 window, virtual list, dark theme, Explorer shell, tray hotkey
-├── shellext/ # nothing_shell.dll: IExplorerCommand handler for Windows 11's compact right-click menu
-└── setup/    # nothing-setup.exe: single-binary self-extracting installer and uninstaller
-package/
-└── AppxManifest.xml  # sparse identity package that registers nothing_shell.dll with Explorer
-```
-
-The installer build packs `package/AppxManifest.xml` into `nothing.msix` with `makeappx.exe`, so it
-needs the **Windows 10/11 SDK**. The package is unsigned by default (Windows 11 accepts it via
-`Add-AppxPackage -AllowUnsigned` from the elevated install step). To sign it, set `NOTHING_SIGN_PFX`,
-`NOTHING_SIGN_PASSWORD` and `NOTHING_SIGN_PUBLISHER` (the cert's exact subject) before building.
-On Windows 10, or if registration fails, the classic `shell\Nothing` verbs remain in place.
-
-### Build Commands
-
-```powershell
-# 1. Clone the repository
 git clone https://github.com/projectGloria/Nothing.git
 cd Nothing
-
-# 2. Compile release binaries (LTO enabled, panic=abort, static CRT)
 cargo build --release
-
-# 3. Run unit tests
-cargo test
-
-# 4. Build single-file standalone installer
-.\build-installer.cmd
-# Outputs -> target\release\nothing-setup.exe
+.\target\release\Nothing.exe --install
 ```
 
-### Developer Modes
+Approve the UAC prompt. The installer copies `Nothing.exe` and `nothing-svc.exe` into Program Files, registers and starts **Nothing Index**, and adds a tray launch at sign-in. To remove the service and its index, use **Tools → Uninstall** from the installed app.
 
-The service binary provides useful CLI testing flags:
+### Build the legacy installer
+
+With the Windows SDK's `makeappx.exe` installed, run the build script. It bundles the binaries and the Windows 11 Explorer context-menu package.
 
 ```powershell
-# Elevated: one-shot MFT scan and query timing benchmarks
-nothing-svc --scan C: --bench "chernobyl" "*.zip"
-
-# Elevated: run the indexing engine interactively in the terminal
-nothing-svc --console
-
-# Unelevated: test directory-walking indexer serving UI without service elevation
-nothing-svc --walk C:\Users\me --serve
+.\build-installer.cmd
+.\target\release\nothing-setup.exe
 ```
 
----
+The setup accepts `/S` for silent installation and still requires elevation.
 
-## ⚙️ Configuration
+## Usage
 
-Nothing stores user preferences in `%APPDATA%\Nothing\settings.ini`:
+Open Nothing from Start or press <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</kbd>. Closing the search window hides it in the notification area. In Explorer, choose **Nothing** on a folder or drive, or open that scope with the built client.
+
+```powershell
+.\target\release\Nothing.exe --folder "C:\Users\you\Documents"
+```
+
+### Search syntax
+
+| Query | Matches |
+| --- | --- |
+| `project rust` | Names containing both terms in any order |
+| `cargo \| rustc` | Names containing either term. OR binds tighter than AND. |
+| `"release notes" !draft` | Names containing the phrase, excluding names containing `draft` |
+| `log_????.txt` | Whole names matching the wildcard pattern |
+| `ext:jpg;png;webp` | Files with any of the listed extensions |
+| `!video` | Files with recognized video extensions. Use `!"video"` to exclude the word. |
+| `file:config` or `folder:src` | Files or folders matching the term |
+| `case:README` | Names containing `README` with that capitalization |
+| `path:Documents` | Full paths containing `Documents`. A backslash in a term also enables path matching. |
+
+### Keyboard shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| <kbd>Tab</kbd> | Switch between search and results |
+| <kbd>Enter</kbd> | Focus the results from the search box or open a result from the list |
+| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | Reveal the selected item in Explorer |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | Copy selected full paths as text |
+| <kbd>Ctrl</kbd> + <kbd>I</kbd> / <kbd>Ctrl</kbd> + <kbd>U</kbd> | Toggle Match Case / Match Path |
+| <kbd>Esc</kbd> | Clear the query or hide the window when the query is empty |
+| <kbd>F5</kbd> | Rerun the current search |
+
+### Benchmark a directory without elevation
+
+```powershell
+cargo run --release -p nothing-svc -- --walk "C:\Users\you\Documents" --bench "*.pdf"
+```
+
+## Configuration
+
+Nothing stores window position and size, column widths, search toggles, sort order, and display preferences in `%APPDATA%\Nothing\settings.ini`. Choose the theme under **Tools → Theme** and the list layout under **View**. When the theme follows Windows, `NOTHING_THEME=light` or `NOTHING_THEME=dark` overrides the Windows preference.
+
+The default hotkey is stored as follows.
 
 ```ini
-[window]
-x=320
-y=180
-width=1280
-height=720
-
 [hotkey]
-# Modifiers: Alt=1, Ctrl=2, Shift=4, Win=8 (Default: Win+Alt+Space)
 modifiers=9
 key=32
-
-[ui]
-# 0 = Use System Setting, 1 = Light, 2 = Dark, 3 = Black (OLED)
-theme=2
-# 0 = Details, 1 = Medium Icons, 2 = Large Icons, 3 = Extra Large Icons
-view=0
 ```
 
-> [!NOTE]
-> Theme and View options can also be toggled directly from the **Tools ▸ Theme** and **View** application menus. Setting `NOTHING_THEME=light|dark` overrides system theme detection.
+Add the modifier values for the combination you want (Alt = 1, Ctrl = 2, Shift = 4, Win = 8). The `key` is a Windows virtual-key code, with 32 for Space. Restart Nothing after editing the hotkey. The service stores its index snapshot in `%ProgramData%\Nothing\index.bin`.
 
----
+## Troubleshooting
 
-## 🎨 Design & Icon Philosophy
+- **Indexing service missing or stopped** — Open **Tools → Install / Repair Indexing Service** from the source-built client with `nothing-svc.exe` beside it, or run the legacy installer. Approve the elevation prompt. The service log is at `%ProgramData%\Nothing\service.log`.
+- **A drive is missing from results** — Check that it is a fixed NTFS volume with a drive letter. The default service indexes only those volumes.
+- **The Explorer command is missing on Windows 11** — Look under **Show more options** for the classic **Nothing** command. The compact menu requires successful registration of the package bundled by the legacy installer.
+- **A manual MFT scan fails** — Run `cargo run --release -p nothing-svc -- --scan C:` from an elevated PowerShell window on an NTFS drive.
 
-<p align="center">
-  <img src="assets/icon.png" alt="Nothing Icon Close-up" width="112" height="112" />
-</p>
-
-> *"A magnifying glass whose lens is an empty ring — a zero. Nothing."*
-
-- **The Zero Ring**: Rendered in warm orange (`#FF8A1F`), symbolizing the concept of "Nothing" — emptiness that surfaces everything instantly.
-- **The Precision Handle**: Cast in deep amber (`#D95A0B`), suggesting tool-grade precision and focus.
-- **Procedural Generation**: The icon is computed procedurally with 4x4 sub-pixel anti-aliasing directly at compile time (`crates/ui/res.rs`), leaving zero binary bloat in the source repository.
-- **OLED & Dark Mode**: Handcrafted dark palettes (`#121212` chrome, `#0A0A0A` canvas) and true pitch-black OLED modes designed for distraction-free development environments.
-
----
-
-## 📋 Scope & Current Limits (v1)
-
-- **Filesystem**: Local NTFS volumes with assigned drive letters (C:, D:, etc.). ReFS, FAT32, exFAT, and network shares are not currently supported.
-- **Folder Sizes**: Not calculated dynamically (preserves disk and CPU efficiency).
-- **Access Rights**: Because the indexing service operates as `LocalSystem`, search results may list file names your user account lacks permission to read (matching standard Everything behavior).
-- **Filter Syntax**: Regular expressions, `size:`, and `dm:` filters are planned for upcoming releases.
-
----
-
-## 📜 License & Acknowledgments
-
-This project is open-source software licensed under the **[MIT License](LICENSE)**.
-
-- **Inspiration**: Immense credit to [voidtools Everything](https://www.voidtools.com/) for pioneering instant NTFS search on Windows and proving how fast desktop search can be.
-- **Craftsmanship**: Built with ❤️ using modern [Rust](https://www.rust-lang.org/) and native Windows APIs.
+Released under the [MIT License](LICENSE).
