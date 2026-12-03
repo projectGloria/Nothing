@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::ffi::c_void;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
@@ -24,8 +24,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::com::{
-    Com, IContextMenuVtbl, IShellFolderVtbl, IShellItemArrayVtbl, BHID_DATAOBJECT, BHID_SFUIOBJECT,
-    IID_ICONTEXTMENU, IID_ICONTEXTMENU2, IID_ICONTEXTMENU3, IID_IDATAOBJECT, IID_ISHELLFOLDER,
+    Com, IContextMenuVtbl, IFileOperationVtbl, IShellFolderVtbl, IShellItemArrayVtbl, BHID_DATAOBJECT, BHID_SFUIOBJECT,
+    CLSID_FILEOPERATION, IID_ICONTEXTMENU, IID_ICONTEXTMENU2, IID_ICONTEXTMENU3, IID_IDATAOBJECT, IID_IFILEOPERATION,
+    IID_ISHELLFOLDER, IID_ISHELLITEM,
 };
 use crate::util::wide;
 
@@ -56,6 +57,12 @@ extern "system" {
         cidl: u32,
         rgpidl: *const *const ITEMIDLIST,
         ppsiItemArray: *mut *mut c_void,
+    ) -> windows_sys::core::HRESULT;
+    fn SHCreateItemFromParsingName(
+        pszPath: *const u16,
+        pbc: *mut c_void,
+        riid: *const windows_sys::core::GUID,
+        ppv: *mut *mut c_void,
     ) -> windows_sys::core::HRESULT;
 }
 
@@ -290,6 +297,76 @@ unsafe fn warm() {
     }
 }
 
+/// Delete `paths` via `IFileOperation`, explicitly choosing permanent delete vs Recycle Bin.
+///
+/// Unlike `IContextMenu::InvokeCommand("delete")` (where Windows' shell handler inspects the
+/// live Shift key state and ignores `CMIC_MASK_SHIFT_DOWN` after a confirmation dialog),
+/// `IFileOperation` honours the operation flags directly for both single and multi-item
+/// selections across any number of parent folders.
+///
+/// Assumes the caller has already asked the user for confirmation, so `FOF_NOCONFIRMATION`
+/// avoids a second prompt while preserving progress, error, UAC, and nuke-warning dialogs.
+pub fn delete_files(hwnd: HWND, paths: &[String], permanent: bool) -> bool {
+    const FOF_NOCONFIRMATION: u32 = 0x0010;
+    const FOF_ALLOWUNDO: u32 = 0x0040;
+    const FOF_WANTNUKEWARNING: u32 = 0x4000;
+    const FOFX_RECYCLEONDELETE: u32 = 0x0008_0000;
+    const FOFX_ADDUNDORECORD: u32 = 0x2000_0000;
+
+    if paths.is_empty() {
+        return false;
+    }
+    unsafe {
+        let mut op_ptr = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &CLSID_FILEOPERATION,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IFILEOPERATION,
+            &mut op_ptr,
+        );
+        if hr < 0 || op_ptr.is_null() {
+            return false;
+        }
+        let op = Com(op_ptr);
+        let vtbl = op.vtbl::<IFileOperationVtbl>();
+        if !hwnd.is_null() {
+            let _ = (vtbl.set_owner_window)(op.0, hwnd);
+        }
+        let flags = if permanent {
+            FOF_NOCONFIRMATION
+        } else {
+            FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING
+        };
+        if (vtbl.set_operation_flags)(op.0, flags) < 0 {
+            return false;
+        }
+
+        let mut queued = false;
+        if let Some(ShellSelection::Array(arr)) = selection(paths) {
+            if (vtbl.delete_items)(op.0, arr.0) >= 0 {
+                queued = true;
+            }
+        }
+        if !queued {
+            for p in paths {
+                let mut item_ptr = std::ptr::null_mut();
+                let hr = SHCreateItemFromParsingName(wide(p).as_ptr(), std::ptr::null_mut(), &IID_ISHELLITEM, &mut item_ptr);
+                if hr >= 0 && !item_ptr.is_null() {
+                    let item = Com(item_ptr);
+                    if (vtbl.delete_item)(op.0, item.0, std::ptr::null_mut()) >= 0 {
+                        queued = true;
+                    }
+                }
+            }
+        }
+        if !queued {
+            return false;
+        }
+        (vtbl.perform_operations)(op.0) >= 0
+    }
+}
+
 /// Run a canonical verb ("delete", "properties", ...) the way Explorer would, including
 /// its confirmation dialogs and Recycle Bin behaviour.
 pub fn verb(hwnd: HWND, paths: &[String], verb: &str, shift: bool) {
@@ -467,6 +544,38 @@ mod tests {
             let cm = selection_ui_object(&sel, std::ptr::null_mut(), &IID_ICONTEXTMENU);
             assert!(cm.is_some(), "IContextMenu must be retrieved");
         }
+    }
+
+    #[test]
+    fn test_delete_files_permanent_single_and_multi() {
+        unsafe {
+            windows_sys::Win32::System::Ole::OleInitialize(std::ptr::null());
+        }
+        let base = std::env::temp_dir().join(format!("nothing_del_test_{}", std::process::id()));
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let f1 = dir_a.join("single.txt");
+        std::fs::write(&f1, b"one").unwrap();
+        assert!(delete_files(std::ptr::null_mut(), &[f1.to_string_lossy().into_owned()], true));
+        assert!(!f1.exists(), "single permanent delete should remove the file");
+
+        let f2 = dir_a.join("multi1.txt");
+        let f3 = dir_b.join("multi2.txt");
+        std::fs::write(&f2, b"two").unwrap();
+        std::fs::write(&f3, b"three").unwrap();
+        assert!(delete_files(
+            std::ptr::null_mut(),
+            &[f2.to_string_lossy().into_owned(), f3.to_string_lossy().into_owned()],
+            true,
+        ));
+        assert!(!f2.exists(), "first multi-selected file should be removed");
+        assert!(!f3.exists(), "second multi-selected file in another folder should be removed");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -77,6 +77,36 @@ pub struct IShellItemImageFactoryVtbl {
 pub const CLSID_SHELLLINK: GUID = GUID::from_u128(0x00021401_0000_0000_C000_000000000046);
 pub const IID_ISHELLLINKW: GUID = GUID::from_u128(0x000214F9_0000_0000_C000_000000000046);
 pub const IID_IPERSISTFILE: GUID = GUID::from_u128(0x0000010B_0000_0000_C000_000000000046);
+pub const CLSID_FILEOPERATION: GUID = GUID::from_u128(0x3AD05575_8857_4850_9277_11B85BDB8E09);
+pub const IID_IFILEOPERATION: GUID = GUID::from_u128(0x947AAB5F_0A5C_4C13_B4D6_4BF7836FC9F8);
+pub const IID_ISHELLITEM: GUID = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
+
+/// Shell file operations (Vista+): gives explicit control over Recycle Bin vs permanent
+/// delete without relying on live Shift key state inside IContextMenu::InvokeCommand.
+#[repr(C)]
+pub struct IFileOperationVtbl {
+    pub base: IUnknownVtbl,
+    _advise: usize,
+    _unadvise: usize,
+    pub set_operation_flags: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT,
+    _set_progress_message: usize,
+    _set_progress_dialog: usize,
+    _set_properties: usize,
+    pub set_owner_window: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT,
+    _apply_properties_to_item: usize,
+    _apply_properties_to_items: usize,
+    _rename_item: usize,
+    _rename_items: usize,
+    _move_item: usize,
+    _move_items: usize,
+    _copy_item: usize,
+    _copy_items: usize,
+    pub delete_item: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT,
+    pub delete_items: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HRESULT,
+    _new_item: usize,
+    pub perform_operations: unsafe extern "system" fn(*mut c_void) -> HRESULT,
+    _get_any_operations_aborted: usize,
+}
 
 /// Shortcut (.lnk) writer, used by the installer for the Start menu entry.
 #[repr(C)]

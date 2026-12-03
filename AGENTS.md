@@ -21,17 +21,15 @@ Instant NTFS file search for Windows (Everything-class): Rust workspace, raw Win
 
 ## Personal Rules (Brain)
 - **Commit Format:** Write one plain sentence stating what changed and why; do not use `feat:`/`fix:`/`chore:` conventional-commit prefixes.
+- **Releases:** Only through `/gloria-github-release` (`brain release`); never create release tags or releases by hand.
 - **Path Privacy:** Always use `C:\Users\you` in documentation, comments, and examples—never hardcode the local machine's real username.
+- **Release Workflow:** `.github/workflows/release.yml` is a copy of `GloriaSetup/templates/release.yml`; edit only its `build` job (see `.brain/github-actions.md`).
 - **Git Branching:** Never create new branches or git worktrees. Always work directly on `main` until explicitly told otherwise.
-- **Versioning (Major/Minor Changes):** Before changing minor/major versions or dropping `-alpha` on breaking or major feature work, stop and ask for the exact target version.
-- **Window Chrome:** Disable native OS titlebars; build an integrated frameless titlebar with drag region, double-click maximize, and custom min/max/close controls.
-- **Desktop Shell Lock:** Lock the app shell to `100vw x 100vh` (`overflow: hidden`) with internal scroll panes and `user-select: none` on UI chrome.
-- **Scrollbars:** Ban raw OS scrollbars; use thin (4–6px) themed scrollbars with transparent tracks and zero layout shift.
-- **Interactive Controls:** Custom-style all form controls; define explicit `hover`, `active`, `focus-visible`, and `disabled` states with snappy 120–180ms transitions.
+- **Versioning:** Never bump versions during normal work. The user picks the version at release time and `/gloria-github-release` sets it in every version file at once; keep version files in sync with each other otherwise.
 
 ## Playbooks (Read Before Task)
 - **Building & Packaging:** Read `.brain/building-the-project.md` before packaging, compiling release binaries, or building an installer.
-- **GitHub Actions & Releases:** Read `.brain/github-actions.md` before creating/modifying `.github/workflows/*.yml`, setting up release automation, or preparing a first release push.
+- **GitHub Actions & Releases:** Read `.brain/github-actions.md` before creating/modifying `.github/workflows/*.yml`, setting up release automation, or debugging a failed release.
 
 ## Repo Guardrails & Gotchas
 - **Commit & Push Policy:** Never run `git commit`, `git tag`, or `git push` unless explicitly asked; never force-push to `main`. On "commit and push": verify build and tests, confirm version manifests are synced, commit on `main`, push to `origin main`. Releases here are tag-driven: `.github/workflows/release.yml` runs only on `v*` tags (or manual dispatch), so a push to `main` publishes nothing.
@@ -45,4 +43,4 @@ Instant NTFS file search for Windows (Everything-class): Rust workspace, raw Win
 - `cargo build --release` and `cargo test` pass; if `crates/setup` or packaging changed, `build-installer.cmd` succeeds.
 - For runtime/packaging changes, `Cargo.toml` and `gloria.toml` versions match.
 
-<!-- brain-sync: 8d80a5ed2479 -->
+<!-- brain-sync: 5c5ab84327c4 repo: 2b1a11ab8c81 -->

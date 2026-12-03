@@ -8,8 +8,29 @@ use std::fs::{File, OpenOptions};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use nothing_core::proto::{self, Request, Row, Status, R};
-use windows_sys::Win32::Foundation::HWND;
+use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, HWND};
+use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::util::wide;
+
+/// Open the service named pipe, waiting briefly if all instances are momentarily busy
+/// (e.g. while `fetch_sync` or another client is connecting).
+pub fn connect_pipe() -> Option<File> {
+    let pipe_w = wide(proto::PIPE_NAME);
+    for _ in 0..4 {
+        match OpenOptions::new().read(true).write(true).open(proto::PIPE_NAME) {
+            Ok(f) => return Some(f),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
+                if unsafe { WaitNamedPipeW(pipe_w.as_ptr(), 1000) } == 0 {
+                    return None;
+                }
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
 pub const FIRST_ROWS: u32 = 120;
 
@@ -63,7 +84,7 @@ impl Conn {
         for _ in 0..2 {
             let was_disconnected = self.pipe.is_none();
             if self.pipe.is_none() {
-                self.pipe = OpenOptions::new().read(true).write(true).open(proto::PIPE_NAME).ok();
+                self.pipe = connect_pipe();
                 if self.pipe.is_some() && was_disconnected {
                     self.reconnected = true;
                     // Restore active query on the new server session

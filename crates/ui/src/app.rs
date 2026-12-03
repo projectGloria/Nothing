@@ -243,27 +243,67 @@ thread_local! {
     static APP_BORROWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static HWND_EDIT: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
     static HWND_LIST: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
+    static HWND_MAIN: std::cell::Cell<HWND> = const { std::cell::Cell::new(null_mut()) };
     static PENDING_QUERY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static PENDING_LAYOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_IPC: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_ICONS: std::cell::RefCell<Vec<(String, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PENDING_THUMBS: std::cell::RefCell<Vec<Done>> = const { std::cell::RefCell::new(Vec::new()) };
     static CACHED_THEME: std::cell::Cell<(u32, u32, HBRUSH)> = const { std::cell::Cell::new((0, 0, null_mut())) };
-    /// Shell calls that pump messages (ShellExecute, drag and drop, Explorer reveal). Run
-    /// only once the App borrow is released: a paint dispatched inside them would find the
-    /// App borrowed, so the list's custom draw and GETDISPINFO would go unanswered and the
-    /// row would be painted blank in the theme's blue.
+    /// Shell calls and modal dialogs that pump messages (ShellExecute, drag and drop,
+    /// Explorer reveal, Delete confirmation + IFileOperation, Properties). Run only once
+    /// the App borrow is released: a paint or IPC message dispatched inside them would
+    /// find the App borrowed, blanking the list or dropping query results.
     static DEFERRED: std::cell::RefCell<Vec<Deferred>> = const { std::cell::RefCell::new(Vec::new()) };
     /// A list notification went unanswered because the App was borrowed: repaint the list
     /// once it is free, so whatever got painted blank is redrawn properly.
     static PENDING_LIST_REPAINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PENDING_WINDOW_REPAINT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 enum Deferred {
     Open(HWND, Vec<String>),
     Reveal(String),
     Drag(HWND, Vec<String>),
+    Delete(HWND, Vec<String>, bool),
+    Properties(HWND, Vec<String>),
 }
 
 fn defer(d: Deferred) {
     DEFERRED.with(|q| q.borrow_mut().push(d));
+}
+
+fn run_delete(hwnd: HWND, paths: Vec<String>, permanent: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let msg = if paths.len() == 1 {
+        let name = std::path::Path::new(&paths[0])
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&paths[0]);
+        if permanent {
+            format!("Are you sure you want to permanently delete '{}'?", name)
+        } else {
+            format!("Are you sure you want to move '{}' to the Recycle Bin?", name)
+        }
+    } else if permanent {
+        format!("Are you sure you want to permanently delete these {} items?", paths.len())
+    } else {
+        format!("Are you sure you want to move these {} items to the Recycle Bin?", paths.len())
+    };
+    let title = if permanent { "Delete Permanently" } else { "Delete" };
+    let ret = unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(&msg).as_ptr(),
+            wide(title).as_ptr(),
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1,
+        )
+    };
+    if ret == IDYES && shell::delete_files(hwnd, &paths, permanent) {
+        with_app(|a| a.ipc.send(Cmd::Status));
+    }
 }
 
 fn run_deferred() {
@@ -279,6 +319,8 @@ fn run_deferred() {
             }
             Deferred::Reveal(p) => shell::reveal(&p),
             Deferred::Drag(hwnd, paths) => shell::drag(hwnd, &paths),
+            Deferred::Delete(hwnd, paths, permanent) => run_delete(hwnd, paths, permanent),
+            Deferred::Properties(hwnd, paths) => shell::verb(hwnd, &paths, "properties", false),
         }
     }
 }
@@ -297,10 +339,22 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
             APP_BORROWED.with(|b| b.set(false));
             let query = PENDING_QUERY.with(|q| q.take());
             let layout = PENDING_LAYOUT.with(|l| l.replace(false));
-            if query.is_some() || layout {
+            let ipc = PENDING_IPC.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            let icons = PENDING_ICONS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            let thumbs = PENDING_THUMBS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            if query.is_some() || layout || !ipc.is_empty() || !icons.is_empty() || !thumbs.is_empty() {
                 with_app(|a| {
                     if layout {
                         a.layout();
+                    }
+                    for ev in ipc {
+                        a.on_ipc(ev);
+                    }
+                    for (path, idx) in icons {
+                        a.on_icon(path, idx);
+                    }
+                    for d in thumbs {
+                        a.on_thumb(d);
                     }
                     if let Some(keep) = query {
                         a.run_query(keep);
@@ -312,6 +366,12 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
                 let list = HWND_LIST.with(|h| h.get());
                 if !list.is_null() {
                     unsafe { InvalidateRect(list, null(), 0) };
+                }
+            }
+            if PENDING_WINDOW_REPAINT.with(|r| r.replace(false)) {
+                let main = HWND_MAIN.with(|h| h.get());
+                if !main.is_null() {
+                    unsafe { InvalidateRect(main, null(), 0) };
                 }
             }
         }
@@ -537,6 +597,7 @@ pub fn run(start_hidden: bool, folder: Option<String>) -> i32 {
         SetWindowSubclass(list, Some(list_proc), 1, 0);
         SetWindowSubclass(edit, Some(edit_proc), 2, 0);
         SetWindowSubclass(header, Some(header_proc), 3, 0);
+        HWND_MAIN.with(|h| h.set(hwnd));
         HWND_EDIT.with(|h| h.set(edit));
         HWND_LIST.with(|h| h.set(list));
 
@@ -664,6 +725,14 @@ impl App {
         }
     }
 
+    fn first_visible_row(&self) -> u32 {
+        if self.settings.view == VIEW_DETAILS {
+            unsafe { SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0).max(0) as u32 }
+        } else {
+            self.visible_range().map_or(0, |(lo, _)| lo)
+        }
+    }
+
     /// `keep` = refresh in place (index changed) instead of a new search.
     fn run_query(&mut self, keep: bool) {
         self.gen = self.gen.wrapping_add(1);
@@ -671,6 +740,7 @@ impl App {
         self.requested.clear();
         self.thumbs.dirty = true;
         self.thumbs.invalidate_failed();
+        let top = self.first_visible_row();
         if keep {
             let mut saved_sel = HashSet::new();
             let mut saved_foc = None;
@@ -692,15 +762,17 @@ impl App {
             }
             self.saved_selection = saved_sel;
             self.saved_focus = saved_foc;
-            let old = std::mem::take(&mut self.rows);
-            self.stale = old;
         } else {
             self.saved_selection.clear();
             self.saved_focus = None;
-            self.rows.clear();
-            self.stale.clear();
         }
-        let first_row = if keep { unsafe { SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) as u32 } } else { 0 };
+        // Keep current rows in `stale` until Event::Result arrives so the list never
+        // flashes blank while a query or rapid series of refreshes is in flight.
+        self.stale.extend(std::mem::take(&mut self.rows));
+        if self.stale.len() > 6000 {
+            self.stale.retain(|&k, _| (k as i64 - top as i64).abs() < 2000);
+        }
+        let first_row = if keep { top } else { 0 };
         self.ipc.send(Cmd::Query {
             gen: self.gen,
             text: self.search_text(),
@@ -713,6 +785,9 @@ impl App {
     }
 
     fn request_page(&mut self, page: u32) {
+        if self.inflight.is_some() {
+            return;
+        }
         if page * PAGE < self.total && self.requested.insert(page) {
             self.ipc.send(Cmd::Rows { gen: self.gen, first: page * PAGE, count: PAGE });
         }
@@ -762,7 +837,7 @@ impl App {
         }
         // Bound the cache: keep what's near the viewport.
         if self.rows.len() > 6000 {
-            let top = unsafe { SendMessageW(self.list, LVM_GETTOPINDEX, 0, 0) as i64 };
+            let top = self.first_visible_row() as i64;
             self.rows.retain(|&k, _| (k as i64 - top).abs() < 2000);
             self.requested.clear();
         }
@@ -784,6 +859,12 @@ impl App {
                 self.connected = true;
                 self.total = total;
                 self.micros = micros;
+                if !keep {
+                    self.stale.clear();
+                } else {
+                    self.stale.retain(|&k, _| k < total);
+                }
+                self.restoring_selection = true;
                 unsafe {
                     if keep {
                         SendMessageW(self.list, LVM_SETITEMCOUNT, total as usize, (LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL) as isize);
@@ -791,7 +872,7 @@ impl App {
                         st.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
                         SendMessageW(self.list, LVM_SETITEMSTATE, usize::MAX, &st as *const _ as isize);
                     } else {
-                        SendMessageW(self.list, LVM_SETITEMCOUNT, total as usize, 0);
+                        SendMessageW(self.list, LVM_SETITEMCOUNT, total as usize, LVSICF_NOINVALIDATEALL as isize);
                         let mut st: LVITEMW = std::mem::zeroed();
                         st.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
                         SendMessageW(self.list, LVM_SETITEMSTATE, usize::MAX, &st as *const _ as isize);
@@ -803,6 +884,12 @@ impl App {
                 self.store_rows(first, rows);
                 unsafe { InvalidateRect(self.list, null(), 0) };
                 self.invalidate_status();
+                if let Some(s) = self.status.as_ref() {
+                    if s.version != self.last_version {
+                        self.last_version = s.version;
+                        self.run_query(true);
+                    }
+                }
             }
             Event::Rows { gen, first, rows } => {
                 if gen == self.gen {
@@ -815,9 +902,10 @@ impl App {
                         let reconnected = !self.connected || !self.have_result;
                         self.connected = true;
                         let changed = s.version != self.last_version;
-                        self.last_version = s.version;
+                        let ver = s.version;
                         self.status = Some(s);
                         if self.inflight.is_none() && (reconnected || changed) {
+                            self.last_version = ver;
                             self.run_query(self.have_result);
                         }
                     }
@@ -1362,7 +1450,7 @@ impl App {
         // A private pipe session can't see our result set, so re-run the query there and
         // read the needed ranges. Same text, same sort => same order.
         use nothing_core::proto::{self, Request, R};
-        let Ok(mut p) = std::fs::OpenOptions::new().read(true).write(true).open(proto::PIPE_NAME) else { return };
+        let Some(mut p) = crate::ipc::connect_pipe() else { return };
         let mut buf = Vec::new();
         let q = Request::Query { gen: 0, sort: self.settings.sort, desc: self.settings.desc, opts: self.opts(), text: self.search_text() };
         if proto::write_request(&mut p, &q).is_err() || proto::read_frame(&mut p, &mut buf).is_err() {
@@ -1539,33 +1627,6 @@ impl App {
         }
     }
 
-    fn install_service(&mut self, uninstall: bool) {
-        let arg = if uninstall { "--uninstall" } else if install::is_packaged_install() { "--install-service" } else { "--install" };
-        match install::elevate_and_wait(arg) {
-            Some(0) => {
-                if uninstall {
-                    message("Nothing", "Uninstalled. The index service is removed; files are deleted at next reboot if in use.", false);
-                    self.exit();
-                } else if arg == "--install-service" {
-                    self.ipc.send(Cmd::Status);
-                } else {
-                    let installed = install::install_dir().join("Nothing.exe");
-                    let here = std::env::current_exe().ok();
-                    if here.as_deref() != Some(installed.as_path()) {
-                        // Hand over to the installed copy (unelevated, like this one).
-                        crate::release_single_instance();
-                        let _ = std::process::Command::new(&installed).spawn();
-                        self.exit();
-                    } else {
-                        self.ipc.send(Cmd::Status);
-                    }
-                }
-            }
-            Some(code) => message("Nothing", &format!("Setup failed (code {code})."), true),
-            None => {} // UAC declined
-        }
-    }
-
     /// Keyboard shortcuts, handled before dispatch. Returns true if consumed.
     fn pre_translate(&mut self, msg: &MSG) -> bool {
         if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
@@ -1598,7 +1659,9 @@ impl App {
             }
             VK_RETURN if alt => {
                 let p = self.selected_paths(64);
-                shell::verb(self.hwnd, &p, "properties", shift);
+                if !p.is_empty() {
+                    defer(Deferred::Properties(self.hwnd, p));
+                }
                 true
             }
             VK_RETURN if ctrl => {
@@ -1646,35 +1709,7 @@ impl App {
             VK_DELETE if in_list => {
                 let p = self.selected_paths(10_000);
                 if !p.is_empty() {
-                    let msg = if p.len() == 1 {
-                        let name = std::path::Path::new(&p[0])
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or(&p[0]);
-                        if shift {
-                            format!("Are you sure you want to permanently delete '{}'?", name)
-                        } else {
-                            format!("Are you sure you want to move '{}' to the Recycle Bin?", name)
-                        }
-                    } else {
-                        if shift {
-                            format!("Are you sure you want to permanently delete these {} items?", p.len())
-                        } else {
-                            format!("Are you sure you want to move these {} items to the Recycle Bin?", p.len())
-                        }
-                    };
-                    let title = if shift { "Delete Permanently" } else { "Delete" };
-                    let ret = unsafe {
-                        MessageBoxW(
-                            self.hwnd,
-                            wide(&msg).as_ptr(),
-                            wide(title).as_ptr(),
-                            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON1,
-                        )
-                    };
-                    if ret == IDYES {
-                        shell::verb(self.hwnd, &p, "delete", shift);
-                    }
+                    defer(Deferred::Delete(self.hwnd, p, shift));
                 }
                 true
             }
@@ -1787,7 +1822,6 @@ impl App {
             }
             x if (ID_VIEW_BASE..ID_VIEW_BASE + 4).contains(&x) => self.set_view((x - ID_VIEW_BASE) as u8),
             x if (ID_THEME_BASE..ID_THEME_BASE + 4).contains(&x) => self.set_theme((x - ID_THEME_BASE) as u8),
-            ID_INSTALL => self.install_service(false),
             _ => {}
         }
     }
@@ -1921,7 +1955,7 @@ impl App {
                 // CDIS_SELECTED there, and the theme decides from the real state anyway.
                 let state = unsafe { SendMessageW(self.list, LVM_GETITEMSTATE, i, (LVIS_SELECTED | LVIS_DROPHILITED) as isize) } as u32;
                 let selected = (state & (LVIS_SELECTED | LVIS_DROPHILITED)) != 0;
-                let is_cut = self.rows.get(&(i as u32)).is_some_and(|r| self.cut_paths.contains(&r.full));
+                let is_cut = self.rows.get(&(i as u32)).or_else(|| self.stale.get(&(i as u32))).is_some_and(|r| self.cut_paths.contains(&r.full));
                 if !selected {
                     // Hover: same trick with a fainter orange instead of the theme's blue
                     // hot box. Our own hover_row, because an owner-data list reports
@@ -2077,6 +2111,16 @@ impl App {
             }
         }
         thumbs.schedule(items.into_iter());
+    }
+
+    fn on_icon(&mut self, path: String, idx: i32) {
+        for (i, r) in self.rows.iter_mut() {
+            if r.full == path && idx >= 0 {
+                r.icon = idx;
+                unsafe { SendMessageW(self.list, LVM_REDRAWITEMS, *i as usize, *i as isize) };
+            }
+        }
+        self.icons.resolved(path, idx);
     }
 
     fn on_thumb(&mut self, d: Done) {
@@ -2249,15 +2293,44 @@ fn is_caption_button(ht: u32) -> bool {
     matches!(ht, HTMENU | HTMINBUTTON | HTMAXBUTTON | HTCLOSE)
 }
 
+fn run_install_service(uninstall: bool) {
+    let arg = if uninstall { "--uninstall" } else if install::is_packaged_install() { "--install-service" } else { "--install" };
+    match install::elevate_and_wait(arg) {
+        Some(0) => {
+            if uninstall {
+                message("Nothing", "Uninstalled. The index service is removed; files are deleted at next reboot if in use.", false);
+                with_app(|a| a.exit());
+            } else if arg == "--install-service" {
+                with_app(|a| a.ipc.send(Cmd::Status));
+            } else {
+                let installed = install::install_dir().join("Nothing.exe");
+                let here = std::env::current_exe().ok();
+                if here.as_deref() != Some(installed.as_path()) {
+                    // Hand over to the installed copy (unelevated, like this one).
+                    crate::release_single_instance();
+                    let _ = std::process::Command::new(&installed).spawn();
+                    with_app(|a| a.exit());
+                } else {
+                    with_app(|a| a.ipc.send(Cmd::Status));
+                }
+            }
+        }
+        Some(code) => message("Nothing", &format!("Setup failed (code {code})."), true),
+        None => {} // UAC declined
+    }
+}
+
 fn dispatch_command(id: u16) {
     enum Action {
         None,
+        Install,
         ConfirmUninstall(HWND),
         Syntax,
         About(bool),
     }
     let act = with_app(|a| {
         match id {
+            ID_INSTALL => Action::Install,
             ID_UNINSTALL => Action::ConfirmUninstall(a.hwnd),
             ID_SYNTAX => Action::Syntax,
             ID_ABOUT => Action::About(a.hotkey_ok),
@@ -2269,12 +2342,13 @@ fn dispatch_command(id: u16) {
     }).unwrap_or(Action::None);
 
     match act {
+        Action::Install => run_install_service(false),
         Action::ConfirmUninstall(hwnd) => {
             let r = unsafe {
                 MessageBoxW(hwnd, wide("Remove the indexing service and its index?").as_ptr(), wide("Nothing").as_ptr(), MB_YESNO | MB_ICONQUESTION)
             };
             if r == IDYES {
-                with_app(|a| a.install_service(true));
+                run_install_service(true);
             }
         }
         Action::Syntax => {
@@ -2510,7 +2584,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_PAINT => {
-                with_app(|a| a.paint());
+                if with_app(|a| a.paint()).is_none() {
+                    PENDING_WINDOW_REPAINT.with(|r| r.set(true));
+                    return DefWindowProcW(hwnd, msg, wp, lp);
+                }
                 0
             }
             WM_ERASEBKGND => 1,
@@ -2599,27 +2676,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 0
             }
             WM_APP_IPC => {
-                let ev = Box::from_raw(lp as *mut Event);
-                with_app(|a| a.on_ipc(*ev));
+                let mut ev = Some(*Box::from_raw(lp as *mut Event));
+                if with_app(|a| a.on_ipc(ev.take().unwrap())).is_none() {
+                    if let Some(ev) = ev {
+                        PENDING_IPC.with(|q| q.borrow_mut().push(ev));
+                    }
+                }
                 0
             }
             WM_APP_ICON => {
-                let b = Box::from_raw(lp as *mut (String, i32));
-                let (path, idx) = *b;
-                with_app(|a| {
-                    for (i, r) in a.rows.iter_mut() {
-                        if r.full == path && idx >= 0 {
-                            r.icon = idx;
-                            SendMessageW(a.list, LVM_REDRAWITEMS, *i as usize, *i as isize);
-                        }
+                let mut b = Some(*Box::from_raw(lp as *mut (String, i32)));
+                if with_app(|a| {
+                    let (path, idx) = b.take().unwrap();
+                    a.on_icon(path, idx);
+                }).is_none() {
+                    if let Some(item) = b {
+                        PENDING_ICONS.with(|q| q.borrow_mut().push(item));
                     }
-                    a.icons.resolved(path, idx);
-                });
+                }
                 0
             }
             WM_APP_THUMB => {
-                let d = Box::from_raw(lp as *mut Done);
-                with_app(|a| a.on_thumb(*d));
+                let mut d = Some(*Box::from_raw(lp as *mut Done));
+                if with_app(|a| a.on_thumb(d.take().unwrap())).is_none() {
+                    if let Some(d) = d {
+                        PENDING_THUMBS.with(|q| q.borrow_mut().push(d));
+                    }
+                }
                 0
             }
             WM_APP_TRAY => {
