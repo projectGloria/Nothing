@@ -1540,12 +1540,14 @@ impl App {
     }
 
     fn install_service(&mut self, uninstall: bool) {
-        let arg = if uninstall { "--uninstall" } else { "--install" };
+        let arg = if uninstall { "--uninstall" } else if install::is_packaged_install() { "--install-service" } else { "--install" };
         match install::elevate_and_wait(arg) {
             Some(0) => {
                 if uninstall {
                     message("Nothing", "Uninstalled. The index service is removed; files are deleted at next reboot if in use.", false);
                     self.exit();
+                } else if arg == "--install-service" {
+                    self.ipc.send(Cmd::Status);
                 } else {
                     let installed = install::install_dir().join("Nothing.exe");
                     let here = std::env::current_exe().ok();
@@ -1596,7 +1598,7 @@ impl App {
             }
             VK_RETURN if alt => {
                 let p = self.selected_paths(64);
-                shell::verb(self.hwnd, &p, "properties");
+                shell::verb(self.hwnd, &p, "properties", shift);
                 true
             }
             VK_RETURN if ctrl => {
@@ -1644,7 +1646,6 @@ impl App {
             VK_DELETE if in_list => {
                 let p = self.selected_paths(10_000);
                 if !p.is_empty() {
-                    let shift = unsafe { GetKeyState(VK_SHIFT as i32) < 0 };
                     let msg = if p.len() == 1 {
                         let name = std::path::Path::new(&p[0])
                             .file_name()
@@ -1672,7 +1673,7 @@ impl App {
                         )
                     };
                     if ret == IDYES {
-                        shell::verb(self.hwnd, &p, "delete");
+                        shell::verb(self.hwnd, &p, "delete", shift);
                     }
                 }
                 true
@@ -2288,7 +2289,9 @@ fn dispatch_command(id: u16) {
                  ext:jpg;png\tby extension\n\
                  !video  !doc\tby type: video audio image doc archive exe\n\
                  file:  folder:\tonly files / only folders\n\
-                 case:  path:\tper-term match case / match full path\n\n\
+                 case:  path:\tper-term match case / match full path\n\
+                 :dupe\t\tfiles with the same name and size\n\
+                 :dupe:name  :dupe:size\tmatch only by name or size\n\n\
                  Enter open · Ctrl+Enter open folder · Ctrl+C copy · Ctrl+Shift+C copy path\n\
                  Del delete · Alt+Enter properties · Esc clear/hide · Win+Alt+Space show",
                 false,

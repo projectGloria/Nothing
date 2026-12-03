@@ -8,6 +8,8 @@
 //!   `ext:jpg;png`  `file:` `folder:` `case:` `path:`   modifiers, stackable (`case:path:Foo`)
 //!   `!video`       file type: `!` + a name from `TYPES` is an extension set, not a NOT.
 //!                  `!"video"` (any quote) keeps the old meaning: exclude names with "video".
+//!   `:dupe`        files sharing a name and byte size within the matching results.
+//!   `:dupe:size`   match by byte size only. `:dupe:name` matches by name only.
 //!
 //! Execution: every live entry is tested on all cores into a bitset, then the presorted
 //! permutation for the requested column is walked and filtered by that bitset. Sorting a
@@ -58,6 +60,14 @@ pub struct Query {
     /// the needles. Used to prove a new query only narrows the previous one.
     plain: Option<Vec<Vec<u8>>>,
     path_slots: usize,
+    duplicates: Option<Duplicates>,
+}
+
+#[derive(Clone, Copy)]
+enum Duplicates {
+    NameAndSize,
+    Size,
+    Name,
 }
 
 /// `!<name>` file-type macros. Exact, case-insensitive token match only, so `!videos` or
@@ -121,7 +131,26 @@ impl Query {
     pub fn parse(text: &str, opts: u8) -> Query {
         let mut groups: Vec<Vec<Term>> = Vec::new();
         let mut join_next = false;
+        let mut duplicates = None;
         for (tok, quoted) in tokenize(text) {
+            let mut v = tok.as_str();
+            if !quoted {
+                for (suffix, mode) in [
+                    (":dupe:size", Duplicates::Size),
+                    (":dupe:name", Duplicates::Name),
+                    (":dupe", Duplicates::NameAndSize),
+                ] {
+                    let Some(start) = tok.len().checked_sub(suffix.len()) else { continue };
+                    if tok.get(start..).is_some_and(|end| end.eq_ignore_ascii_case(suffix)) {
+                        duplicates = Some(mode);
+                        v = &tok[..start];
+                        break;
+                    }
+                }
+                if v.is_empty() {
+                    continue;
+                }
+            }
             if tok == "|" && !quoted {
                 join_next = !groups.is_empty();
                 continue;
@@ -135,12 +164,11 @@ impl Query {
                 only: Only::Any,
                 pat: Pat::All,
             };
-            let mut v: &str = &tok;
             // Folded extension set, from `ext:` or a `!type` macro.
             let mut ext: Option<Vec<Vec<u8>>> = None;
             // Checked before the NOT loop: `!video` must not become neg + "video". Only a
             // single bang qualifies, so `!!video` stays the (silly) double negation.
-            if let Some(exts) = tok.strip_prefix('!').filter(|_| !quoted).and_then(file_type) {
+            if let Some(exts) = v.strip_prefix('!').filter(|_| !quoted).and_then(file_type) {
                 ext = Some(exts.iter().map(|e| e.as_bytes().to_vec()).collect());
                 v = "";
             }
@@ -222,11 +250,11 @@ impl Query {
                 path_slots += 1;
             }
         }
-        Query { groups, plain, path_slots }
+        Query { groups, plain, path_slots, duplicates }
     }
 
     pub fn is_all(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.is_empty() && self.duplicates.is_none()
     }
 
     /// The most selective single-term name-substring group, if any: it can drive the
@@ -263,6 +291,9 @@ impl Query {
     /// True if every result of `self` is guaranteed to be a result of `prev`: each of
     /// prev's needles occurs inside some needle of ours (typing more characters).
     pub fn narrows(&self, prev: &Query) -> bool {
+        if self.duplicates.is_some() || prev.duplicates.is_some() {
+            return false;
+        }
         match (&self.plain, &prev.plain) {
             (Some(a), Some(b)) => b.iter().all(|nb| a.iter().any(|na| memchr::memmem::find(na, nb).is_some())),
             _ => false,
@@ -544,7 +575,36 @@ pub fn search(ix: &Index, q: &Query, sort: Sort, desc: bool) -> Vec<u32> {
     } else {
         fill(0, &mut bits);
     }
+    if let Some(mode) = q.duplicates {
+        bits = duplicate_matches(ix, mode, &bits);
+    }
     filter_order(order, &bits, desc)
+}
+
+fn duplicate_matches(ix: &Index, mode: Duplicates, candidates: &[u64]) -> Vec<u64> {
+    // Both orders keep equal keys adjacent, including name-and-size keys in the size order.
+    let order = match mode {
+        Duplicates::Name => &ix.by_name,
+        Duplicates::Size | Duplicates::NameAndSize => &ix.by_size,
+    };
+    let mut matches = vec![0; candidates.len()];
+    let mut mark = |id: u32| matches[(id / 64) as usize] |= 1 << (id % 64);
+    for group in order.chunk_by(|&a, &b| match mode {
+        Duplicates::NameAndSize => ix.size[a as usize] == ix.size[b as usize] && ix.folded(a) == ix.folded(b),
+        Duplicates::Size => ix.size[a as usize] == ix.size[b as usize],
+        Duplicates::Name => ix.folded(a) == ix.folded(b),
+    }) {
+        if group.len() < 2 {
+            continue;
+        }
+        let mut files = group.iter().copied().filter(|&id| !ix.is_dir(id) && candidates[(id / 64) as usize] & (1 << (id % 64)) != 0);
+        if let (Some(first), Some(second)) = (files.next(), files.next()) {
+            mark(first);
+            mark(second);
+            files.for_each(&mut mark);
+        }
+    }
+    matches
 }
 
 /// Candidate generation for the common case (a plain name substring): instead of one
@@ -649,6 +709,29 @@ mod tests {
     fn run(q: &str) -> Vec<String> {
         let ix = sample();
         search(&ix, &Query::parse(q, 0), Sort::Name, false).iter().map(|&i| ix.name(i).to_string()).collect()
+    }
+
+    #[test]
+    fn duplicate_suffixes_group_filtered_files() {
+        let mut ix = sample();
+        let same = ix.push(0, 4, "A.TXT", 0, 300, 11);
+        let same_name = ix.push(0, 6, "a.txt", 0, 400, 12);
+        let same_size = ix.push(0, 6, "copy.bin", 0, 300, 13);
+        ix.push(0, 6, "empty", 0, 0, 14);
+        ix.push(0, 6, "a.txt", flag::DIR, 0, 15);
+        ix.rebuild_sorts();
+
+        let find = |text| search(&ix, &Query::parse(text, 0), Sort::Date, false);
+        assert_eq!(find(":dupe"), [2, same]);
+        assert_eq!(find(":DUPE:NAME"), [2, same, same_name]);
+        assert_eq!(find(":dupe:size"), [2, same, same_size]);
+        assert_eq!(find("ext:txt:dupe:size"), [2, same]);
+        assert_eq!(find(r"Users\ :dupe"), [2, same]);
+        assert!(find(r"Windows\ :dupe:size").is_empty());
+        assert!(find("\":dupe\"").is_empty());
+        let dupe = Query::parse(":dupe", 0);
+        assert!(!dupe.narrows(&Query::parse("", 0)));
+        assert!(!Query::parse("txt", 0).narrows(&dupe));
     }
 
     #[test]

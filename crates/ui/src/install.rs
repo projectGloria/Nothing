@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE};
 use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
 use windows_sys::Win32::System::Registry::{
@@ -14,7 +14,7 @@ use windows_sys::Win32::System::Services::{
     ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW, OpenServiceW,
     QueryServiceStatus, StartServiceW, SC_ACTION, SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_ALL_ACCESS, SC_MANAGER_CONNECT, SERVICE_ALL_ACCESS,
     SERVICE_AUTO_START, SERVICE_CONFIG_DESCRIPTION, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL,
-    SERVICE_FAILURE_ACTIONSW, SERVICE_NO_CHANGE, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
+    SERVICE_FAILURE_ACTIONSW, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject, INFINITE};
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
@@ -151,6 +151,48 @@ pub fn service_state() -> Option<u32> {
     (unsafe { QueryServiceStatus(s.0, &mut st) } != 0).then_some(st.dwCurrentState)
 }
 
+const SERVICE_EXE: &str = "nothing-svc.exe";
+
+fn app_dir() -> Option<PathBuf> {
+    Some(std::env::current_exe().ok()?.parent()?.to_path_buf())
+}
+
+pub fn is_packaged_install() -> bool {
+    app_dir().is_some_and(|dir| dir.join("install-manifest.json").is_file() && dir.join(SERVICE_EXE).is_file())
+}
+
+pub fn provision_packaged_service() {
+    if !is_packaged_install() {
+        return;
+    }
+    let Some(bundled) = app_dir().and_then(|dir| std::fs::read(dir.join(SERVICE_EXE)).ok()) else { return };
+    let installed = std::fs::read(install_dir().join(SERVICE_EXE));
+    if matches!(service_state(), None | Some(SERVICE_STOPPED)) || installed.as_ref().ok() != Some(&bundled) {
+        if is_elevated() {
+            install_service_only();
+        } else {
+            elevate_and_wait("--install-service");
+        }
+    }
+}
+
+pub fn install_service_only() -> i32 {
+    let result = app_dir().ok_or_else(|| std::io::Error::other("Cannot locate the bundled service")).and_then(|src| {
+        if !src.join(SERVICE_EXE).is_file() {
+            return Err(std::io::Error::other("The installer is missing nothing-svc.exe"));
+        }
+        let dst = install_dir();
+        std::fs::create_dir_all(&dst)?;
+        cancel_pending_deletes(&dst);
+        install_index_service(&src, &dst)
+    });
+    if let Err(e) = result {
+        crate::app::message("Nothing Index", &format!("Could not set up the indexing service. {e}"), true);
+        return 1;
+    }
+    0
+}
+
 fn stop_and_wait(s: &Sc) {
     unsafe {
         let mut st: SERVICE_STATUS = std::mem::zeroed();
@@ -274,31 +316,61 @@ pub fn install() -> i32 {
         crate::app::message("Install", &format!("Cannot create {}: {e}", dst.display()), true);
         return 3;
     }
+    if let Err(e) = install_index_service(&src, &dst) {
+        crate::app::message("Install", &format!("Could not set up the indexing service. {e}"), true);
+        return 4;
+    }
+    if let Err(e) = copy_into(&src, &dst, "Nothing.exe") {
+        crate::app::message("Install", &format!("Copying Nothing.exe failed: {e}"), true);
+        return 5;
+    }
+    // Explorer keeps nothing_shell.dll loaded; copy_into renames it out of the way.
+    for f in PACKAGE_FILES.into_iter().filter(|f| src.join(f).exists()) {
+        let _ = copy_into(&src, &dst, f);
+    }
+    reg_sz(RUN_KEY, "Nothing", &format!("\"{}\" --startup", dst.join("Nothing.exe").display()));
+    register_uninstaller(&dst);
+    register_verbs(&dst);
+    register_package(&dst);
+    if let Err(e) = create_start_menu_shortcut(&dst.join("Nothing.exe")) {
+        crate::app::message("Install", &format!("Could not add Nothing to the Start menu: {e}"), true);
+    }
+    0
+}
+
+fn install_index_service(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::io::Error;
+
     unsafe {
         let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ALL_ACCESS);
         if scm.is_null() {
-            return 4;
+            return Err(Error::last_os_error());
         }
         let scm = Sc(scm);
         let name = wide(SERVICE_NAME);
         let existing = OpenServiceW(scm.0, name.as_ptr(), SERVICE_ALL_ACCESS);
-        if !existing.is_null() {
-            stop_and_wait(&Sc(existing));
-        }
-        for f in ["nothing-svc.exe", "Nothing.exe"] {
-            if let Err(e) = copy_into(&src, &dst, f) {
-                crate::app::message("Install", &format!("Copying {f} failed: {e}"), true);
-                return 5;
+        let existing = if existing.is_null() {
+            let error = Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) {
+                return Err(error);
             }
-        }
-        // Explorer keeps nothing_shell.dll loaded; copy_into renames it out of the way.
-        for f in PACKAGE_FILES.into_iter().filter(|f| src.join(f).exists()) {
-            let _ = copy_into(&src, &dst, f);
-        }
-        let bin = wide(&format!("\"{}\"", dst.join("nothing-svc.exe").display()));
-        let svc = if !existing.is_null() {
-            let s = Sc(OpenServiceW(scm.0, name.as_ptr(), SERVICE_ALL_ACCESS));
-            ChangeServiceConfigW(
+            None
+        } else {
+            let service = Sc(existing);
+            stop_and_wait(&service);
+            let mut status: SERVICE_STATUS = std::mem::zeroed();
+            if QueryServiceStatus(service.0, &mut status) == 0 {
+                return Err(Error::last_os_error());
+            }
+            if status.dwCurrentState != SERVICE_STOPPED {
+                return Err(Error::other("The existing indexing service did not stop"));
+            }
+            Some(service)
+        };
+        copy_into(src, dst, SERVICE_EXE)?;
+        let bin = wide(&format!("\"{}\"", dst.join(SERVICE_EXE).display()));
+        let svc = if let Some(s) = existing {
+            if ChangeServiceConfigW(
                 s.0,
                 SERVICE_WIN32_OWN_PROCESS,
                 SERVICE_AUTO_START,
@@ -310,8 +382,9 @@ pub fn install() -> i32 {
                 std::ptr::null(),
                 std::ptr::null(),
                 std::ptr::null(),
-            );
-            let _ = SERVICE_NO_CHANGE;
+            ) == 0 {
+                return Err(Error::last_os_error());
+            }
             s
         } else {
             let s = CreateServiceW(
@@ -330,8 +403,7 @@ pub fn install() -> i32 {
                 std::ptr::null(),
             );
             if s.is_null() {
-                crate::app::message("Install", &format!("CreateService failed: {}", std::io::Error::last_os_error()), true);
-                return 6;
+                return Err(Error::last_os_error());
             }
             Sc(s)
         };
@@ -352,16 +424,14 @@ pub fn install() -> i32 {
             lpsaActions: actions.as_mut_ptr(),
         };
         ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, &fa as *const _ as *const _);
-        StartServiceW(svc.0, 0, std::ptr::null());
+        if StartServiceW(svc.0, 0, std::ptr::null()) == 0 {
+            let error = Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING as i32) {
+                return Err(error);
+            }
+        }
     }
-    reg_sz(RUN_KEY, "Nothing", &format!("\"{}\" --startup", dst.join("Nothing.exe").display()));
-    register_uninstaller(&dst);
-    register_verbs(&dst);
-    register_package(&dst);
-    if let Err(e) = create_start_menu_shortcut(&dst.join("Nothing.exe")) {
-        crate::app::message("Install", &format!("Could not add Nothing to the Start menu: {e}"), true);
-    }
-    0
+    Ok(())
 }
 
 /// All-users Start menu folder. Windows Search lists apps from the shortcuts in here, so

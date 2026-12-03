@@ -44,6 +44,15 @@ fn main() {
     let has = |f: &str| args.iter().any(|a| a == f);
     let folder = args.iter().position(|a| a == "--folder").and_then(|i| args.get(i + 1)).cloned();
 
+    if has("--install-service") {
+        let code = if install::is_elevated() {
+            install::install_service_only()
+        } else {
+            install::elevate_and_wait("--install-service").unwrap_or(1) as i32
+        };
+        std::process::exit(code);
+    }
+
     if has("--install") || has("--uninstall") {
         let uninstall = has("--uninstall");
         let code = if install::is_elevated() {
@@ -96,6 +105,7 @@ fn main() {
         // OLE (not just COM): drag-and-drop and the file clipboard need it.
         OleInitialize(std::ptr::null());
     }
+    install::provision_packaged_service();
     let code = app::run(has("--startup"), folder);
     release_single_instance();
     std::process::exit(code);

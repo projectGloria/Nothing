@@ -74,6 +74,7 @@ jobs:
           $exe = "target\release\Nothing.exe"
           if (-not (Test-Path $exe)) { throw "Built binary not found: $exe" }
           Copy-Item $exe "stage\Nothing.exe"
+          Copy-Item "target\release\nothing-svc.exe" "stage\nothing-svc.exe"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

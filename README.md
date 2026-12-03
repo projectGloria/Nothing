@@ -105,6 +105,11 @@ Open Nothing from Start or press <kbd>Win</kbd> + <kbd>Alt</kbd> + <kbd>Space</k
 | `file:config` or `folder:src` | Files or folders matching the term |
 | `case:README` | Names containing `README` with that capitalization |
 | `path:Documents` | Full paths containing `Documents`. A backslash in a term also enables path matching. |
+| `:dupe` | Files sharing both a filename and an exact byte size |
+| `:dupe:name` | Files sharing a filename, including the extension, ignoring case |
+| `:dupe:size` | Files sharing an exact byte size |
+
+Duplicate searches return every file in a matching group. Add a suffix to a filtered search, such as `ext:jpg :dupe:size`, to look for groups within those results. These modes compare indexed names and sizes without reading file contents.
 
 ### Keyboard shortcuts
 

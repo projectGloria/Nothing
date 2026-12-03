@@ -184,10 +184,10 @@ pub fn forward_menu_msg(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     None
 }
 
-fn invoke(cm: &Com, hwnd: HWND, verb_a: *const u8, verb_w: *const u16, pt: POINT) {
+fn invoke(cm: &Com, hwnd: HWND, verb_a: *const u8, verb_w: *const u16, pt: POINT, shift: bool) {
     let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
     unsafe {
-        if GetKeyState(VK_SHIFT as i32) < 0 {
+        if shift {
             mask |= CMIC_MASK_SHIFT_DOWN;
         }
         if GetKeyState(VK_CONTROL as i32) < 0 {
@@ -250,7 +250,8 @@ pub fn context_menu(hwnd: HWND, paths: &[String], pt: POINT, extra: &[(u32, &str
                 // Verb by ordinal: MAKEINTRESOURCE(cmd - idCmdFirst). The menu must still
                 // exist here: some handlers look their items up during InvokeCommand.
                 let ord = (c - 1) as usize;
-                invoke(&cm, hwnd, ord as *const u8, ord as *const u16, pt);
+                let shift = GetKeyState(VK_SHIFT as i32) < 0;
+                invoke(&cm, hwnd, ord as *const u8, ord as *const u16, pt, shift);
                 None
             }
         };
@@ -291,7 +292,7 @@ unsafe fn warm() {
 
 /// Run a canonical verb ("delete", "properties", ...) the way Explorer would, including
 /// its confirmation dialogs and Recycle Bin behaviour.
-pub fn verb(hwnd: HWND, paths: &[String], verb: &str) {
+pub fn verb(hwnd: HWND, paths: &[String], verb: &str, shift: bool) {
     if let Some(sel) = selection(paths) {
         if let Some(cm) = selection_ui_object(&sel, hwnd, &IID_ICONTEXTMENU) {
             unsafe {
@@ -299,7 +300,7 @@ pub fn verb(hwnd: HWND, paths: &[String], verb: &str) {
                 (cm.vtbl::<IContextMenuVtbl>().query_context_menu)(cm.0, menu, 0, 1, 0x7FFF, CMF_NORMAL);
                 let a: Vec<u8> = verb.bytes().chain(std::iter::once(0)).collect();
                 let w = wide(verb);
-                invoke(&cm, hwnd, a.as_ptr(), w.as_ptr(), POINT { x: 0, y: 0 });
+                invoke(&cm, hwnd, a.as_ptr(), w.as_ptr(), POINT { x: 0, y: 0 }, shift);
                 DestroyMenu(menu);
                 return;
             }
@@ -314,7 +315,7 @@ pub fn verb(hwnd: HWND, paths: &[String], verb: &str) {
             (cm.vtbl::<IContextMenuVtbl>().query_context_menu)(cm.0, menu, 0, 1, 0x7FFF, CMF_NORMAL);
             let a: Vec<u8> = verb.bytes().chain(std::iter::once(0)).collect();
             let w = wide(verb);
-            invoke(&cm, hwnd, a.as_ptr(), w.as_ptr(), POINT { x: 0, y: 0 });
+            invoke(&cm, hwnd, a.as_ptr(), w.as_ptr(), POINT { x: 0, y: 0 }, shift);
             DestroyMenu(menu);
         }
     }
